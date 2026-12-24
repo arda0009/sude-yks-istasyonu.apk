@@ -35,9 +35,12 @@ EVCIL_DURUM_SAHNE_SONEK = {
 }
 
 
+_EVCIL_DOSYA_ONBELLEK = {}
+
+
 def evcil_sahne_b64_getir(anahtar="IDLE", ozel_sozluk=None, evrim_asamasi="BEBEK"):
     """Kedinin büyüme evresine (1..4) ve duygu/eylem durumuna göre 3D Pixar / Talking Tom
-    tarzı oda ve kedi fotoğrafını (base64 JPEG) döndürür.
+    tarzı oda ve kedi fotoğrafını (base64 JPEG) bellek önbelleğinden (0 ms) döndürür.
     """
     anahtar_u = str(anahtar or "IDLE").upper()
     evrim_u = str(evrim_asamasi or "BEBEK").upper()
@@ -54,26 +57,30 @@ def evcil_sahne_b64_getir(anahtar="IDLE", ozel_sozluk=None, evrim_asamasi="BEBEK
         sonek = EVCIL_DURUM_SAHNE_SONEK.get(anahtar_u, "IDLE")
         birlesik_anahtar = f"{onek}_{sonek}"
 
-    dosya_adi = f"{birlesik_anahtar.lower()}.jpg"
+    if birlesik_anahtar in _EVCIL_DOSYA_ONBELLEK:
+        return _EVCIL_DOSYA_ONBELLEK[birlesik_anahtar]
+
     gomulu_b64 = (
         EVCIL_3D_GORSELLER_B64.get(birlesik_anahtar)
         or EVCIL_3D_GORSELLER_B64.get(anahtar_u)
         or EVCIL_3D_GORSELLER_B64.get("S1_IDLE", "")
     )
+    if gomulu_b64:
+        _EVCIL_DOSYA_ONBELLEK[birlesik_anahtar] = gomulu_b64
+        return gomulu_b64
+
+    dosya_adi = f"{birlesik_anahtar.lower()}.jpg"
     try:
         kok_dizin = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
         evcil_dizin = os.path.join(kok_dizin, "assets", "evcil")
-        os.makedirs(evcil_dizin, exist_ok=True)
         baz_ad = os.path.splitext(dosya_adi)[0]
         for uzanti in (".gif", ".png", ".jpg", ".jpeg", ".webp"):
             aday_yol = os.path.join(evcil_dizin, baz_ad + uzanti)
             if os.path.exists(aday_yol) and os.path.getsize(aday_yol) > 100:
                 with open(aday_yol, "rb") as fh:
-                    return base64.b64encode(fh.read()).decode("ascii")
-        hedef_yol = os.path.join(evcil_dizin, dosya_adi)
-        if gomulu_b64 and not os.path.exists(hedef_yol):
-            with open(hedef_yol, "wb") as fh:
-                fh.write(base64.b64decode(gomulu_b64))
+                    okunan = base64.b64encode(fh.read()).decode("ascii")
+                    _EVCIL_DOSYA_ONBELLEK[birlesik_anahtar] = okunan
+                    return okunan
     except Exception:
         pass
     return gomulu_b64

@@ -30,59 +30,81 @@ from netler_excel import *
 
 # ==========================================
 # BULUT (FIREBASE), BİLDİRİM (NTFY) VE YAPAY ZEKA İSTEKLERİ
+# (Keep-Alive HTTP Session havuzu ile her istekte SSL/TCP el sıkışma gecikmesi sıfırlanır)
 # ==========================================
-def bulut_oku(kullanici=None):
+_HTTP_OTURUM_YEREL = threading.local()
+
+
+def _http_oturumu():
     if requests is None:
         raise RuntimeError("'requests' paketi yüklü değil")
+    s = getattr(_HTTP_OTURUM_YEREL, "session", None)
+    if s is None and hasattr(requests, "Session"):
+        try:
+            s = requests.Session()
+            _HTTP_OTURUM_YEREL.session = s
+        except Exception:
+            s = requests
+    return s or requests
+
+
+def bulut_oku(kullanici=None):
+    s = _http_oturumu()
     yol = f"{FIREBASE_URL}/users/{kullanici}.json" if kullanici else f"{FIREBASE_URL}/users.json"
-    r = requests.get(yol, timeout=10)
+    r = s.get(yol, timeout=6)
     r.raise_for_status()
     return r.json()
 
 
 def bulut_get(yol, params=None):
-    if requests is None:
-        raise RuntimeError("'requests' paketi yüklü değil")
-    r = requests.get(f"{FIREBASE_URL}/{yol}.json", params=params, timeout=10)
+    s = _http_oturumu()
+    r = s.get(f"{FIREBASE_URL}/{yol}.json", params=params, timeout=6)
     r.raise_for_status()
     return r.json()
 
 
 def bulut_sil(yol):
-    if requests is None:
-        raise RuntimeError("'requests' paketi yüklü değil")
-    r = requests.delete(f"{FIREBASE_URL}/{yol}.json", timeout=10)
+    s = _http_oturumu()
+    r = s.delete(f"{FIREBASE_URL}/{yol}.json", timeout=6)
     r.raise_for_status()
 
 
 def bulut_patch(yol, veri):
-    if requests is None:
-        raise RuntimeError("'requests' paketi yüklü değil")
-    r = requests.patch(f"{FIREBASE_URL}/{yol}.json", json=veri, timeout=10)
+    s = _http_oturumu()
+    zaman_asimi = 45 if "resim" in str(yol) else 12
+    r = s.patch(f"{FIREBASE_URL}/{yol}.json", json=veri, timeout=zaman_asimi)
     r.raise_for_status()
 
 
 def ntfy_gonder(konu, baslik, mesaj, oncelik=3):
     if requests is None:
         return False, "'requests' paketi yüklü değil"
-    if not konu:
+    konu_t = str(konu or "").strip()
+    if not konu_t:
         return False, "bildirim konusu yok"
-    try:
-        r = requests.post(
-            NTFY_SUNUCU,
-            json={"topic": konu, "title": baslik, "message": mesaj, "priority": oncelik},
-            timeout=10,
-        )
-        r.raise_for_status()
-        return True, ""
-    except Exception as ex:
-        return False, str(ex)
+    veri = {
+        "topic": konu_t,
+        "title": str(baslik or "YKS İstasyonu"),
+        "message": str(mesaj or ""),
+        "priority": max(1, min(5, int(oncelik or 3))),
+    }
+    son_hata = ""
+    for deneme in range(2):
+        try:
+            s = _http_oturumu()
+            r = s.post(NTFY_SUNUCU, json=veri, timeout=10)
+            r.raise_for_status()
+            return True, ""
+        except Exception as ex:
+            son_hata = str(ex)
+            if deneme == 0:
+                time.sleep(0.4)
+    return False, son_hata
 
 
 def bulut_guncelle(kullanici, veri):
-    if requests is None:
-        raise RuntimeError("'requests' paketi yüklü değil")
-    r = requests.patch(f"{FIREBASE_URL}/users/{kullanici}.json", json=veri, timeout=10)
+    s = _http_oturumu()
+    r = s.patch(f"{FIREBASE_URL}/users/{kullanici}.json", json=veri, timeout=6)
     r.raise_for_status()
 
 
@@ -221,15 +243,19 @@ def main(page: ft.Page):
         if oturum["kullanici"]:
             bulut_olay.set()
 
-    def not_cek():
-        """Panelden eklenen sürpriz notları (herkese ya da bu kullanıcıya özel) buluttan alır."""
+    def not_cek(onbellek_guncelle=True):
+        """Panelden eklenen sürpriz notları (herkese ya da bu kullanıcıya özel) buluttan alır ve önbelleğe yazar."""
         try:
             ham = bulut_get("ayarlar/notlar") or {}
-            return [v["m"] for v in ham.values()
-                    if isinstance(v, dict) and v.get("m") and v.get("k", "") in ("", oturum["kullanici"])]
+            liste = [v["m"] for v in ham.values()
+                     if isinstance(v, dict) and v.get("m") and v.get("k", "") in ("", oturum["kullanici"])]
+            if onbellek_guncelle:
+                sosyal["notlar_cache"] = liste
+                sosyal["notlar_son_cek"] = time.time()
+            return liste
         except Exception as ex:
             print("Notlar alınamadı:", ex)
-            return []
+            return list(sosyal.get("notlar_cache") or [])
 
     def aktif_isaretle(ekran=None):
         if oturum["kullanici"]:
@@ -248,17 +274,29 @@ def main(page: ft.Page):
             tema = DB["tema"]
             DB.clear()
             DB.update(db_hazirla({"tema": tema}))
-            zm.update({"durum": "bos", "birikmis": 0.0, "t0": None})
+            zm.update({"durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0, "son_su_saat": 0, "oturum_tarih": ""})
+            ui["son_oturum_tarih"] = ""
             yerel_yaz()
 
     def bildirim_konu_hazirla():
-        """Her öğrenciye tahmin edilemez, kendine özel bir bildirim konusu verir."""
+        """Her öğrenciye tahmin edilemez, kendine özel bir bildirim konusu verir ve eksik ayarları tamamlar."""
         if not oturum["kullanici"]:
             return
+        if not isinstance(DB.get("bildirim"), dict):
+            DB["bildirim"] = dict(VARSAYILAN_BILDIRIM)
+            degisti = True
+        else:
+            degisti = False
+            for k_v, v_v in VARSAYILAN_BILDIRIM.items():
+                if k_v not in DB["bildirim"]:
+                    DB["bildirim"][k_v] = v_v
+                    degisti = True
         b = DB["bildirim"]
         if not b.get("konu"):
             ad = re.sub(r"[^a-z0-9]", "", oturum["kullanici"].translate(str.maketrans("çğıöşü", "cgiosu"))) or "ogrenci"
             b["konu"] = f"yks-{ad}-{os.urandom(4).hex()}"
+            degisti = True
+        if degisti:
             kaydet("bildirim")
 
     def yonetici_haber(baslik, mesaj):
@@ -276,7 +314,7 @@ def main(page: ft.Page):
         "sekme": 0, "alt": None, "net_tab": 0, "net_sinav": "TYT", "ders": None,
         "surpriz": "", "panel_giris": False, "panel_tab": 0, "eglence_tab": 0, "panel_hata": "",
         "plan_gun": datetime.now().weekday(), "giris_mod": "giris" if oturum["kullanici"] else "kayit", "hata": "",
-        "gs_tarih": "", "gs_puan": 0, "gs_not": "", "panel_ogrenci": None, "taslak": "",
+        "gs_tarih": "", "son_oturum_tarih": "", "gs_puan": 0, "gs_not": "", "panel_ogrenci": None, "taslak": "",
         "sosyal_tab": 0, "sosyal_alt": None,      # None (Akış), "sohbet", "oyun"
         "sohbet_tab": 0,                          # 0: Genel Sohbet, 1: Özel Sohbetler
         "aktif_dm": None,                         # pairId (açık özel sohbet)
@@ -309,7 +347,7 @@ def main(page: ft.Page):
     }
     oyun = {"xox": [""] * 9, "xox_kazanan": None}
     zm = {
-        "mod": "krono", "durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0,
+        "mod": "krono", "durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0, "oturum_tarih": "",
         "son_su_saat": 0,                         # Kronometrede her 1 saatte (3600 sn) su bildirimi takibi
         "label": ft.Text("00:00:00", size=44, weight=ft.FontWeight.W_800),
         "ring": ft.ProgressRing(value=0.0, width=240, height=240, stroke_width=12),
@@ -457,14 +495,15 @@ def main(page: ft.Page):
     def yenile():
         with ui_kilit:
             icerik_guncelle(renk())
+            _flet_agac_onar()
             try:
                 page.update()
             except Exception as ex:
                 try:
                     page.overlay.clear()
-                    _flet_agac_onar()
                     ui["_anahtar"] = None
                     icerik_guncelle(renk())
+                    _flet_agac_onar()
                     page.update()
                 except Exception as ex2:
                     print("Yenile hatasi:", ex, ex2)
@@ -671,27 +710,66 @@ def main(page: ft.Page):
         )
 
     # ==========================================
-    # 6. ÖDÜL SİSTEMİ (ana sayfada gösterilir + seri başarımları)
+    # 6. ÖDÜL SİSTEMİ (ana sayfada gösterilir + ders çalışma serisi başarımları)
     # ==========================================
-    def kullanici_seri_istatistikleri():
-        """Giriş yapmış kullanıcının en uzun aktif serisini ve aktif seri (2+ gün) sayısını döndürür."""
-        ben = kullanici_adi()
-        if not ben:
-            return 0, 0
-        bugun_iso = istanbul_bugun()
+    def ders_calisma_serisi_bilgisi():
+        """Öğrencinin ders çalıştığı günlerden aktif ardışık seri (🔥 gün) ve en uzun ders serisini hesaplar."""
+        calisilan_gunler = set()
+
+        def tarih_ekle(t_str):
+            try:
+                calisilan_gunler.add(datetime.strptime(str(t_str).strip(), "%d.%m.%Y").date())
+            except Exception:
+                pass
+
+        for t_str, sn_v in (DB.get("calisma_sn") or {}).items():
+            if int(sayi(sn_v)) > 0:
+                tarih_ekle(t_str)
+        for t_str, dk_v in (DB.get("calisma_log") or {}).items():
+            if int(sayi(dk_v)) > 0:
+                tarih_ekle(t_str)
+        for g in (DB.get("gunluk") or []):
+            if isinstance(g, dict) and (sayi(g.get("sn")) > 0 or sayi(g.get("saat")) > 0):
+                tarih_ekle(g.get("tarih"))
+        if zm.get("durum") != "bos" and gecen_sn() > 0:
+            tarih_ekle(aktif_calisma_tarihi())
+
+        try:
+            bugun_d = datetime.strptime(bugun_str(), "%d.%m.%Y").date()
+        except Exception:
+            bugun_d = datetime.now().date()
+        dun_d = bugun_d - timedelta(days=1)
+
+        bugun_calisildi = bugun_d in calisilan_gunler
+        aktif = 0
+        imlec = bugun_d if bugun_calisildi else (dun_d if dun_d in calisilan_gunler else None)
+        while imlec is not None and imlec in calisilan_gunler:
+            aktif += 1
+            imlec -= timedelta(days=1)
+
         en_uzun = 0
-        aktif_arkadas_sayisi = 0
-        for pid, kayit in (sosyal.get("seri") or {}).items():
-            u1, u2 = cift_kullanicilar(pid)
-            if ben not in (u1, u2):
-                continue
-            d = seri_gorunum_durumu(kayit, bugun_iso)
-            s_ = d["sayi"]
-            if s_ > en_uzun:
-                en_uzun = s_
-            if s_ >= 2:
-                aktif_arkadas_sayisi += 1
-        return en_uzun, aktif_arkadas_sayisi
+        mevcut_kosu = 0
+        onceki_d = None
+        for d_ in sorted(calisilan_gunler):
+            if onceki_d is not None and (d_ - onceki_d).days == 1:
+                mevcut_kosu += 1
+            else:
+                mevcut_kosu = 1
+            if mevcut_kosu > en_uzun:
+                en_uzun = mevcut_kosu
+            onceki_d = d_
+
+        return {
+            "aktif": aktif,
+            "en_uzun": max(aktif, en_uzun),
+            "bugun_calisildi": bugun_calisildi,
+            "toplam_gun": len(calisilan_gunler),
+        }
+
+    def kullanici_seri_istatistikleri():
+        """Giriş yapmış kullanıcının en uzun aktif ders serisini ve mevcut aktif ders serisini döndürür."""
+        bilgi = ders_calisma_serisi_bilgisi()
+        return bilgi["en_uzun"], bilgi["aktif"]
 
     def basarim_kutlama_kontrol(kod, baslik, acik_mi):
         """Bir başarım ilk kez açıldığında konfeti patlatır ve bildirim gösterir."""
@@ -709,7 +787,9 @@ def main(page: ft.Page):
         max_tyt = max(tyt) if tyt else 0.0
         max_saat = max([sayi(g.get("saat")) for g in DB["gunluk"]] + [gun_sn(bugun_str()) / 3600.0])
         kayitli_gun = len({g["tarih"] for g in DB["gunluk"]})
-        en_uzun_seri, aktif_seri_sayisi = kullanici_seri_istatistikleri()
+        ders_seri = ders_calisma_serisi_bilgisi()
+        aktif_ders_seri = ders_seri["aktif"]
+        en_uzun_ders_seri = ders_seri["en_uzun"]
 
         def basari(kod, ad, aciklama, acik, odul, ikon_metin=None):
             basarim_kutlama_kontrol(kod, ad, acik)
@@ -734,21 +814,21 @@ def main(page: ft.Page):
                    kayitli_gun >= 5, "Ödül: Ufak bir sürpriz hediye seni bekliyor!"),
             basari("zirve_tyt", f"Zirve Yürüyüşü ({HEDEF_TYT:g} Net!)", f"TYT'de {HEDEF_TYT:g} neti aş! (Rekorun: {max_tyt:g} net)",
                    max_tyt >= HEDEF_TYT, "Ödül: Birlikte geziyor ve tatlı yiyoruz! 🎉"),
-            basari("seri_2", "İlk Kıvılcım (2 Gün Seri! 🔥)",
-                   f"Bir arkadaşınla özel sohbette 2 günlük seri yakala. (En uzun: {en_uzun_seri} gün)",
-                   en_uzun_seri >= 2, "Başarım Açıldı: Sohbet ateşi yandı! 🔥", "🔥"),
-            basari("seri_7", "Alev Ustası (7 Gün Seri! 🔥🔥)",
-                   f"Bir arkadaşınla 7 günlük sohbet serisine ulaş. (En uzun: {en_uzun_seri} gün)",
-                   en_uzun_seri >= 7, "Başarım Açıldı: Tam 1 haftalık kesintisiz seri! 🔥🔥", "🔥🔥"),
-            basari("seri_30", "Sönmeyen Ateş (30 Gün Seri! 🔥🔥🔥)",
-                   f"Bir arkadaşınla 30 günlük sohbet serisine ulaş. (En uzun: {en_uzun_seri} gün)",
-                   en_uzun_seri >= 30, "Başarım Açıldı: 1 aylık efsanevi dostluk serisi! 🔥🔥🔥", "🔥🔥🔥"),
-            basari("seri_100", "Yüzyıllık Efsane (100 Gün Seri! 🔥🔥🔥🔥)",
-                   f"Bir arkadaşınla 100 günlük sohbet serisine ulaş. (En uzun: {en_uzun_seri} gün)",
-                   en_uzun_seri >= 100, "Başarım Açıldı: 100 günlük kırılmaz rekor! 👑🔥", "👑"),
-            basari("seri_5_arkadas", "Sosyal Kelebek (5 Arkadaşla Seri!)",
-                   f"Aynı anda 5 farklı arkadaşınla aktif seri (2+ gün) yap. (Aktif: {aktif_seri_sayisi}/5)",
-                   aktif_seri_sayisi >= 5, "Başarım Açıldı: Sosyal çevren alev alıyor! 🦋🔥", "🦋"),
+            basari("seri_2", "İlk Kıvılcım (2 Gün Ders Serisi! 🔥)",
+                   f"Üst üste 2 gün ders çalış. (Aktif: {aktif_ders_seri} gün • Rekor: {en_uzun_ders_seri} gün)",
+                   en_uzun_ders_seri >= 2, "Başarım Açıldı: Ders çalışma ateşi yandı! 🔥", "🔥"),
+            basari("seri_7", "Alev Ustası (7 Gün Ders Serisi! 🔥🔥)",
+                   f"Üst üste 7 gün kesintisiz ders çalış. (Rekorun: {en_uzun_ders_seri} gün)",
+                   en_uzun_ders_seri >= 7, "Başarım Açıldı: Tam 1 haftalık kesintisiz ders serisi! 🔥🔥", "🔥🔥"),
+            basari("seri_14", "Disiplin Kahramanı (14 Gün Ders Serisi! 🔥🔥)",
+                   f"Üst üste 14 gün kesintisiz ders çalış. (Rekorun: {en_uzun_ders_seri} gün)",
+                   en_uzun_ders_seri >= 14, "Başarım Açıldı: 2 haftalık sarsılmaz ders disiplini! 🎯🔥", "🎯"),
+            basari("seri_30", "Sönmeyen Ateş (30 Gün Ders Serisi! 🔥🔥🔥)",
+                   f"Üst üste 30 gün kesintisiz ders çalış. (Rekorun: {en_uzun_ders_seri} gün)",
+                   en_uzun_ders_seri >= 30, "Başarım Açıldı: 1 aylık efsanevi çalışma serisi! 🔥🔥🔥", "🔥🔥🔥"),
+            basari("seri_100", "Yüzyıllık Efsane (100 Gün Ders Serisi! 🔥🔥🔥🔥)",
+                   f"Üst üste 100 gün kesintisiz ders çalış. (Rekorun: {en_uzun_ders_seri} gün)",
+                   en_uzun_ders_seri >= 100, "Başarım Açıldı: 100 günlük kırılmaz YKS çalışma rekoru! 👑🔥", "👑"),
         ]
 
         def tamamla(e):
@@ -785,6 +865,25 @@ def main(page: ft.Page):
 
         # --- Başlık ---
         isim = kullanici_adi() or "Şampiyon"
+        ders_seri = ders_calisma_serisi_bilgisi()
+        seri_gun = ders_seri["aktif"]
+        bugun_calisti_mi = ders_seri["bugun_calisildi"]
+        ates_renk = "#FF6D00" if (seri_gun > 0 and bugun_calisti_mi) else (TURUNCU if seri_gun > 0 else r["muted"])
+        ates_rozet = ft.Container(
+            padding=pad_sim(horizontal=10, vertical=4),
+            border_radius=14,
+            bgcolor=opak(0.16, ates_renk),
+            border=kenar(1, ates_renk),
+            tooltip=(
+                f"Günlük ders çalışma serin: {seri_gun} gün"
+                + (" (Bugünkü çalışma tamam! 🔥)" if bugun_calisti_mi else " (Bugün ders çalışıp seriyi devam ettir!)")
+                if seri_gun > 0 else "Henüz ders serin yok — bugün çalışarak ateşi yak!"
+            ),
+            content=ft.Row([
+                ft.Text("🔥", size=18),
+                ft.Text(f"{seri_gun}", size=17, weight=ft.FontWeight.W_800, color=ates_renk),
+            ], spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        )
         avatar_kutu = ft.Container(
             width=46, height=46, border_radius=23, alignment=ORTA, bgcolor=r["hdr"],
             content=ft.Text(isim[:1].upper(), size=20, weight=ft.FontWeight.BOLD, color=okunur_renk(r["hdr"])),
@@ -792,7 +891,10 @@ def main(page: ft.Page):
         header = ft.Row([
             ft.Column([
                 ft.Text(f"{bugun_ad}, {simdi.day} {AYLAR[simdi.month - 1]}", size=12, color=r["muted"]),
-                ft.Text(f"Merhaba {isim}! 👋", size=24, weight=ft.FontWeight.W_800, color=r["txt"]),
+                ft.Row([
+                    ft.Text(f"Merhaba {isim}!", size=24, weight=ft.FontWeight.W_800, color=r["txt"]),
+                    ates_rozet,
+                ], spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ], spacing=2, expand=True),
             avatar_kutu,
         ], vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -865,9 +967,10 @@ def main(page: ft.Page):
         # --- İstatistik kutuları ---
         su = su_guncel()
         mevcut_su = int(su["bardak"])
+        aktif_gun_sn = gun_sn(aktif_calisma_tarihi()) + canli_eklenmemis_sn()
         istatistikler = ft.Row([
-            stat_kutusu(r, ik("TODAY"), sn_kisa(gun_sn(bugun_str())), "Bugün"),
-            stat_kutusu(r, ik("HOURGLASS_BOTTOM"), sn_kisa(toplam_sn()), "Toplam"),
+            stat_kutusu(r, ik("TODAY"), sn_kisa(aktif_gun_sn), "Bugün"),
+            stat_kutusu(r, ik("HOURGLASS_BOTTOM"), sn_kisa(toplam_sn() + canli_eklenmemis_sn()), "Toplam"),
             stat_kutusu(r, ik("WATER_DROP"), f"{mevcut_su}/8", "Su"),
         ], spacing=10)
 
@@ -969,19 +1072,26 @@ def main(page: ft.Page):
         # --- Ödül sistemi ---
         odul_karti = kart(r, ft.Column([
             bolum_basligi(r, ik("CARD_GIFTCARD"), "Ödül Sistemi"),
-            ft.Text("Kilitli başarıları ve 🔥 sohbet serisi ödüllerini aç 👀", size=12, color=r["muted"]),
+            ft.Text("Kilitli başarıları ve 🔥 günlük ders çalışma serisi ödüllerini aç 👀", size=12, color=r["muted"]),
             *oduller_listesi(r),
         ], spacing=10))
 
-        # --- Günün sürpriz notu ---
+        # --- Günün sürpriz notu (0 ms anlık yanıt + arka planda bulut önbelleği tazeleme) ---
         def not_oku(e):
-            def is_():
-                bulutta = not_cek()
-                havuz = bulutta if bulutta and random.random() < 0.6 else SURPRIZ_NOTLARI
-                ui["surpriz"] = random.choice(havuz)
-                kutlama()
-                yenile()
-            arka_plan(is_)
+            panel_notlar = [
+                v["m"] for v in (panel.get("notlar") or {}).values()
+                if isinstance(v, dict) and v.get("m") and v.get("k", "") in ("", oturum["kullanici"])
+            ]
+            bulutta = list(sosyal.get("notlar_cache") or panel_notlar or [])
+            havuz = list(bulutta if (bulutta and random.random() < 0.6) else SURPRIZ_NOTLARI)
+            adaylar = [n for n in havuz if n != ui.get("surpriz")] or havuz
+            ui["surpriz"] = random.choice(adaylar)
+            kutlama()
+            yenile()
+
+            # Bulut not önbelleği 45 saniyeden eskiyse kullanıcıyı hiç bekletmeden arka planda tazele
+            if (time.time() - float(sosyal.get("notlar_son_cek") or 0.0)) > 45.0:
+                arka_plan(not_cek)
 
         surpriz_icerik = [
             ft.Text("Günün Notu ❤", size=16, weight=ft.FontWeight.W_700, color=r["hdr"]),
@@ -1025,15 +1135,17 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
-    def evcil_postaci_kontrol_et(bildirim_goster=False):
+    def evcil_postaci_kontrol_et(bildirim_goster=False, zorla=False):
         """Öğrencinin çalışma saati, deneme rekoru, seri durumu ve panelden eklenen bulut mektuplarına göre Postacı Kuş mektuplarını açar."""
         try:
+            simdi_z = time.time()
+            if not zorla and not bildirim_goster and (simdi_z - float(evcil_ui.get("son_yerel_mektup_kontrol") or 0.0)) < 15.0:
+                return
+            evcil_ui["son_yerel_mektup_kontrol"] = simdi_z
             evcil_motor.kullanici_ayarla(kullanici_adi())
             tyt_netler = [n["toplam"] for n in DB["netler"] if n.get("sinav") == "TYT"]
             tyt_rekor = max(tyt_netler) if tyt_netler else 0.0
-            en_uzun_seri = max(
-                [int(v.get("mevcut") or 0) for v in (sosyal.get("seri") or {}).values() if isinstance(v, dict)] or [0]
-            )
+            en_uzun_seri = ders_calisma_serisi_bilgisi()["en_uzun"]
             yeni_mektuplar = evcil_motor.postaci_kus_kontrol(
                 toplam_saat=toplam_sn() / 3600.0,
                 seri_gun=max(en_uzun_seri, len(DB["gunluk"])),
@@ -1044,7 +1156,6 @@ def main(page: ft.Page):
             if yeni_mektuplar and bildirim_goster:
                 snack("🐦 Pencerene Postacı Kuş kondu! Yoldaşının odasında yeni bir sürpriz mektup var ✉️")
 
-            simdi_z = time.time()
             if (simdi_z - float(evcil_ui.get("son_mektup_cek") or 0.0)) >= 45.0:
                 evcil_ui["son_mektup_cek"] = simdi_z
 
@@ -1134,7 +1245,8 @@ def main(page: ft.Page):
             ui["sekme"] = 3
             ui["alt"] = None
             ui["evcil_panel"] = None
-            page.navigation_bar.selected_index = 3
+            if page.navigation_bar is not None:
+                page.navigation_bar.selected_index = 3
             yenile()
 
         def karakter_tikla(e):
@@ -1202,8 +1314,37 @@ def main(page: ft.Page):
             return 0
         return max(0, gecen_sn() - int(zm.get("son_kayit") or 0))
 
+    def aktif_calisma_tarihi():
+        """Çalışan veya duraklatılmış oturumun açıldığı tarihi döndürür; oturum yoksa bugünü."""
+        if zm.get("durum") != "bos" and zm.get("oturum_tarih"):
+            return str(zm["oturum_tarih"])
+        return bugun_str()
+
+    def gun_sonu_varsayilan_tarihi():
+        """Saat 12'yi geçse bile kronometre açıldığı/bitirildiği günün tarihini varsayılan gün sonu tarihi yapar."""
+        bugun_t = bugun_str()
+        if zm.get("durum") != "bos" and zm.get("oturum_tarih"):
+            return str(zm["oturum_tarih"])
+        son_t = str(ui.get("son_oturum_tarih") or "").strip()
+        if son_t and not any(g.get("tarih") == son_t for g in DB.get("gunluk", [])):
+            return son_t
+        gun_t = str((DB.get("gun") or {}).get("tarih") or "").strip()
+        if gun_t and gun_t != bugun_t and not any(g.get("tarih") == gun_t for g in DB.get("gunluk", [])):
+            try:
+                gun_dt = datetime.strptime(gun_t, "%d.%m.%Y").date()
+                simdi_dt = datetime.now()
+                if (simdi_dt.date() - gun_dt).days == 1 and simdi_dt.hour < 8 and gun_sn(gun_t) > 0:
+                    return gun_t
+            except Exception:
+                pass
+        return bugun_t
+
     def aktif_sayac_kaydet():
-        """Kronometrenin başlangıç zamanını (baslangic_ts) ve birikmiş süresini kalıcı hafızaya yazar."""
+        """Kronometrenin başlangıç zamanını (baslangic_ts), açıldığı tarihi ve birikmiş süresini kalıcı hafızaya yazar."""
+        aktif_mi = zm.get("durum") in ("calisiyor", "durakladi")
+        oturum_t = (str(zm.get("oturum_tarih") or "").strip() or bugun_str()) if aktif_mi else ""
+        if aktif_mi:
+            zm["oturum_tarih"] = oturum_t
         DB["aktif_sayac"] = {
             "mod": zm.get("mod", "krono"),
             "durum": zm.get("durum", "bos"),
@@ -1211,18 +1352,18 @@ def main(page: ft.Page):
             "birikmis_sn": int(round(float(zm.get("birikmis") or 0.0))),
             "son_kayit_sn": int(zm.get("son_kayit") or 0),
             "son_su_saat": int(zm.get("son_su_saat") or 0),
-            "tarih": bugun_str(),
+            "tarih": oturum_t,
             "ders": ui.get("pomo_ders_kat", "Matematik (Protein)"),
         }
         kaydet("aktif_sayac")
 
     def sayac_farkini_ekle():
-        """Kronometrenin başladığı zaman ile durdurulduğu zaman arasındaki farkı çalışma saatine ekler."""
+        """Kronometrenin başladığı zaman ile durdurulduğu zaman arasındaki farkı kronometreyi açtığı tarihe ekler."""
         toplam = gecen_sn()
         onceden = int(zm.get("son_kayit") or 0)
         fark = max(0, toplam - onceden)
         if fark > 0:
-            t = bugun_str()
+            t = aktif_calisma_tarihi()
             DB["calisma_sn"][t] = int(DB["calisma_sn"].get(t, 0)) + fark
             zm["son_kayit"] = toplam
             kaydet("calisma_sn")
@@ -1235,11 +1376,15 @@ def main(page: ft.Page):
             return
         durum_s = s.get("durum", "bos")
         if durum_s not in ("calisiyor", "durakladi"):
+            zm["oturum_tarih"] = ""
             return
         zm["mod"] = s.get("mod", "krono")
         zm["birikmis"] = float(sayi(s.get("birikmis_sn"), 0.0))
         zm["son_kayit"] = int(sayi(s.get("son_kayit_sn"), 0))
         zm["son_su_saat"] = int(sayi(s.get("son_su_saat"), 0))
+        zm["oturum_tarih"] = str(s.get("tarih") or "").strip() or (
+            str((DB.get("gun") or {}).get("tarih") or "").strip() or bugun_str()
+        )
         if s.get("ders"):
             ui["pomo_ders_kat"] = s["ders"]
         ts = float(sayi(s.get("baslangic_ts"), 0.0))
@@ -1306,11 +1451,14 @@ def main(page: ft.Page):
         kronometre_su_bildirim_kontrol()
         if kok.content is not ui_kapsayici or ui["sekme"] != 1:
             return
+        z_txt = zaman_metni()
+        if z_txt == zm.get("_son_ui_z_txt"):
+            return
+        zm["_son_ui_z_txt"] = z_txt
         with ui_kilit:
-            z_txt = zaman_metni()
             h_deg = halka_degeri()
             canli_ek = canli_eklenmemis_sn()
-            bugun_toplam_sn = gun_sn(bugun_str()) + canli_ek
+            bugun_toplam_sn = gun_sn(aktif_calisma_tarihi()) + canli_ek
             lbl = zm.get("label")
             rng = zm.get("ring")
             ust_r = zm.get("ust_rozet_txt")
@@ -1318,48 +1466,61 @@ def main(page: ft.Page):
             t_txt = zm.get("toplam_txt")
             oda_o = zm.get("oda_odak_txt")
             oda_b = zm.get("oda_bugun_txt")
-            if lbl is not None:
-                lbl.value = z_txt
-                try:
-                    lbl.update()
-                except Exception:
-                    pass
-            if rng is not None:
-                rng.value = h_deg
-                try:
-                    rng.update()
-                except Exception:
-                    pass
-            if ust_r is not None:
-                ust_r.value = f"⏱ {z_txt}"
-                try:
-                    ust_r.update()
-                except Exception:
-                    pass
-            if b_txt is not None:
-                b_txt.value = sn_metni(bugun_toplam_sn)
-                try:
-                    b_txt.update()
-                except Exception:
-                    pass
-            if t_txt is not None:
-                t_txt.value = sn_metni(toplam_sn() + canli_ek)
-                try:
-                    t_txt.update()
-                except Exception:
-                    pass
-            if oda_o is not None:
-                oda_o.value = oda_sure_metni(gecen_sn())
-                try:
-                    oda_o.update()
-                except Exception:
-                    pass
-            if oda_b is not None:
-                oda_b.value = oda_sure_metni(bugun_toplam_sn)
-                try:
-                    oda_b.update()
-                except Exception:
-                    pass
+            aktif_calis_tab = int(ui.get("calis_tab") or 0)
+            if aktif_calis_tab == 0:
+                if lbl is not None and lbl.value != z_txt:
+                    lbl.value = z_txt
+                    try:
+                        lbl.update()
+                    except Exception:
+                        pass
+                if rng is not None and rng.value != h_deg:
+                    rng.value = h_deg
+                    try:
+                        rng.update()
+                    except Exception:
+                        pass
+                if ust_r is not None:
+                    yeni_ust = f"⏱ {z_txt}"
+                    if ust_r.value != yeni_ust:
+                        ust_r.value = yeni_ust
+                        try:
+                            ust_r.update()
+                        except Exception:
+                            pass
+                if b_txt is not None:
+                    yeni_b = sn_metni(bugun_toplam_sn)
+                    if b_txt.value != yeni_b:
+                        b_txt.value = yeni_b
+                        try:
+                            b_txt.update()
+                        except Exception:
+                            pass
+                if t_txt is not None:
+                    yeni_t = sn_metni(toplam_sn() + canli_ek)
+                    if t_txt.value != yeni_t:
+                        t_txt.value = yeni_t
+                        try:
+                            t_txt.update()
+                        except Exception:
+                            pass
+            elif aktif_calis_tab == 1:
+                if oda_o is not None:
+                    yeni_oo = oda_sure_metni(gecen_sn())
+                    if oda_o.value != yeni_oo:
+                        oda_o.value = yeni_oo
+                        try:
+                            oda_o.update()
+                        except Exception:
+                            pass
+                if oda_b is not None:
+                    yeni_ob = oda_sure_metni(bugun_toplam_sn)
+                    if oda_b.value != yeni_ob:
+                        oda_b.value = yeni_ob
+                        try:
+                            oda_b.update()
+                        except Exception:
+                            pass
             try:
                 page.update()
             except Exception:
@@ -1453,6 +1614,7 @@ def main(page: ft.Page):
                 )
             except Exception as ex:
                 print("Ders başlangıç paylaşımı gönderilemedi:", ex)
+                snack(f"⚠️ Fotoğraf buluta gönderilemedi: {ex}")
 
         if senkron:
             is_()
@@ -1461,10 +1623,12 @@ def main(page: ft.Page):
         return pid
 
     def krono_bitir_kaydet():
-        """Çalışan/duraklatılmış oturumun başlangıç zamanıyla şu an arasındaki farkı bugüne ekler ve sıfırlar."""
+        """Çalışan/duraklatılmış oturumun başlangıç zamanıyla şu an arasındaki farkı oturum tarihine ekler ve sıfırlar."""
+        oturum_t = aktif_calisma_tarihi()
         toplam = gecen_sn()
         sayac_farkini_ekle()
-        zm.update({"durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False})
+        ui["son_oturum_tarih"] = oturum_t
+        zm.update({"durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False, "oturum_tarih": ""})
         aktif_sayac_kaydet()
         return toplam
 
@@ -1517,7 +1681,7 @@ def main(page: ft.Page):
             # Eğer kronometre fotoğraf paylaşımını bekliyorsa şimdi başlat!
             if sayac_bekliyor or zm.get("durum") == "bos":
                 simdi_ts = time.time()
-                zm.update({"durum": "calisiyor", "birikmis": 0.0, "t0": simdi_ts, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False})
+                zm.update({"durum": "calisiyor", "birikmis": 0.0, "t0": simdi_ts, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False, "oturum_tarih": bugun_str()})
                 aktif_sayac_kaydet()
                 soz = evcil_motor.pomodoro_basladi(ui["pomo_ders_kat"])
                 evcil_ui["mesaj"] = soz
@@ -1694,13 +1858,13 @@ def main(page: ft.Page):
         Aktif çalışanlar temanın canlı rengiyle, çalışmayanlar soluk renkle gösterilir;
         her öğrencinin kronometreden gelen çalışma süresi anlık olarak güncellenir."""
         if not panel.get("veri") or (time.time() - panel.get("son_cek", 0) > 6.0):
-            canli_calisma_odasi_cek(zorla=False, senkron=not bool(panel.get("veri")))
+            canli_calisma_odasi_cek(zorla=False, senkron=False)
 
         bugun_t = bugun_str()
         ben_k = (kullanici_adi() or "sude").strip().lower()
         ben_aktif = (zm["durum"] == "calisiyor")
         ben_odak_sn = gecen_sn()
-        ben_bugun_sn = gun_sn(bugun_t) + canli_eklenmemis_sn()
+        ben_bugun_sn = gun_sn(aktif_calisma_tarihi()) + canli_eklenmemis_sn()
 
         zm["oda_odak_txt"].value = oda_sure_metni(ben_odak_sn)
         zm["oda_odak_txt"].color = r["txt"]
@@ -1999,7 +2163,7 @@ def main(page: ft.Page):
                 return
             gun_baslangicini_kaydet()
             simdi_ts = time.time()
-            zm.update({"durum": "calisiyor", "birikmis": 0.0, "t0": simdi_ts, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False})
+            zm.update({"durum": "calisiyor", "birikmis": 0.0, "t0": simdi_ts, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False, "oturum_tarih": bugun_str()})
             aktif_sayac_kaydet()
             soz = evcil_motor.pomodoro_basladi(ui["pomo_ders_kat"])
             evcil_ui["mesaj"] = soz
@@ -2045,7 +2209,7 @@ def main(page: ft.Page):
         def sifirla(e):
             ceza_soz = evcil_motor.pomodoro_bozuldu()
             evcil_ui["mesaj"] = ceza_soz
-            zm.update({"durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False})
+            zm.update({"durum": "bos", "birikmis": 0.0, "t0": None, "son_kayit": 0, "son_su_saat": 0, "bildirildi": False, "oturum_tarih": ""})
             ui["ilk_ders_paylasim_acik"] = False
             aktif_sayac_kaydet()
             snack("💥 Kronometre yarıda kesildi! Yoldaşının kafasına silgi düştü 🥺")
@@ -2484,10 +2648,18 @@ def main(page: ft.Page):
                     ui["duzenlenen_net_idx"] = None
                 else:
                     ui["duzenlenen_net_idx"] = gercek_idx
+                    ui["toplu_tarih_duzenle"] = False
                 yenile()
             return f
 
+        def toplu_tarih_duzenle_ac(e):
+            ui["toplu_tarih_duzenle"] = not bool(ui.get("toplu_tarih_duzenle"))
+            if ui["toplu_tarih_duzenle"]:
+                ui["duzenlenen_net_idx"] = None
+            yenile()
+
         hepsi_secili_mi = (len(secili_gorunen) == len(gorunen_indeksler) and len(gorunen_indeksler) > 0)
+        toplu_acik_mi = bool(ui.get("toplu_tarih_duzenle"))
         yonetim_butonlari = [
             ft.Container(
                 padding=pad_sim(horizontal=10, vertical=6), border_radius=12, ink=True,
@@ -2496,6 +2668,14 @@ def main(page: ft.Page):
                 border=kenar(1, r["hdr"] if hepsi_secili_mi else r["border"]),
                 content=ft.Text("☑️ Seçimi Kaldır" if hepsi_secili_mi else "☑️ Tümünü Seç",
                                 size=11, weight=ft.FontWeight.W_700, color=r["hdr"] if hepsi_secili_mi else r["txt"]),
+            ),
+            ft.Container(
+                padding=pad_sim(horizontal=10, vertical=6), border_radius=12, ink=True,
+                on_click=toplu_tarih_duzenle_ac,
+                bgcolor=opak(0.18, r["hdr"]) if toplu_acik_mi else r["bg"],
+                border=kenar(1.5 if toplu_acik_mi else 1, r["hdr"] if toplu_acik_mi else r["border"]),
+                content=ft.Text("✕ Toplu Düzenlemeyi Kapat" if toplu_acik_mi else "📅 Tüm Tarihleri Hızlı Düzenle",
+                                size=11, weight=ft.FontWeight.W_800, color=r["hdr"]),
             ),
         ]
         if secili_gorunen:
@@ -2506,13 +2686,11 @@ def main(page: ft.Page):
                 content=ft.Text(f"🗑 Seçilenleri Sil ({len(secili_gorunen)})", size=11, weight=ft.FontWeight.W_800, color=KIRMIZI),
             ))
 
-        duzenleme_karti = []
-        duz_idx = ui.get("duzenlenen_net_idx")
-        if isinstance(duz_idx, int) and 0 <= duz_idx < len(DB["netler"]):
-            mevcut_d = deneme_satiri_ayristir(DB["netler"][duz_idx])
-            mevcut_sinav = str((DB["netler"][duz_idx] or {}).get("sinav") or "TYT").upper()
+        def _satir_ici_duzenleme_formu_olustur(hedef_idx):
+            mevcut_d = deneme_satiri_ayristir(DB["netler"][hedef_idx])
+            mevcut_sinav = str((DB["netler"][hedef_idx] or {}).get("sinav") or "TYT").upper()
             duz_ad_in = girdi(r, label="Deneme Adı", value=mevcut_d["ad"], expand=True)
-            duz_tarih_in = girdi(r, label="Tarih", value=mevcut_d["tarih"], width=130)
+            duz_tarih_in = girdi(r, label="Tarih (gg.aa.yyyy)", value=mevcut_d["tarih"], width=140)
             duz_sinav_radyo = ft.RadioGroup(
                 value=mevcut_sinav,
                 content=ft.Row([
@@ -2527,7 +2705,7 @@ def main(page: ft.Page):
 
             def duzenleme_kaydet_tikla(e):
                 ok, msg = deneme_duzenle_islem(
-                    duz_idx,
+                    hedef_idx,
                     yeni_ad=duz_ad_in.value,
                     yeni_tarih=duz_tarih_in.value,
                     yeni_sinav=duz_sinav_radyo.value,
@@ -2544,31 +2722,66 @@ def main(page: ft.Page):
                 ui["duzenlenen_net_idx"] = None
                 yenile()
 
-            duzenleme_karti.append(ft.Container(
-                padding=14, border_radius=16, bgcolor=opak(0.10, r["hdr"]), border=kenar(1.5, r["hdr"]),
+            return ft.Container(
+                padding=12, border_radius=14, bgcolor=r["card_bg"], border=kenar(1.5, r["hdr"]),
                 content=ft.Column([
                     ft.Row([
-                        ft.Text(f"✏️ Deneme Netlerini Düzenle: {mevcut_d['ad']}", size=14, weight=ft.FontWeight.W_800, color=r["hdr"], expand=True),
-                        buton(r, "✕ Vazgeç", duzenleme_iptal_tikla, ikincil=True, yukseklik=32),
+                        ft.Text(f"✏️ Düzenle: {mevcut_d['ad']}", size=13, weight=ft.FontWeight.W_800, color=r["hdr"], expand=True),
+                        buton(r, "✕ Kapat", duzenleme_iptal_tikla, ikincil=True, yukseklik=30),
                     ]),
                     ft.Row([duz_ad_in, duz_tarih_in], spacing=8),
                     duz_sinav_radyo,
                     ft.Row([duz_tr_in, duz_sos_in], spacing=8),
                     ft.Row([duz_mat_in, duz_fen_in], spacing=8),
-                    buton(r, "💾 Değişiklikleri Kaydet", duzenleme_kaydet_tikla, genis=True, yukseklik=42),
+                    buton(r, "💾 Değişiklikleri Kaydet", duzenleme_kaydet_tikla, genis=True, yukseklik=40),
+                ], spacing=8),
+            )
+
+        toplu_duzenleme_karti = []
+        if toplu_acik_mi and indeksli_kayitlar:
+            toplu_girdiler = []
+            toplu_satirlar_ui = []
+            for g_idx, k_item in indeksli_kayitlar:
+                d_parsed = deneme_satiri_ayristir(k_item)
+                t_ad_in = girdi(r, label="Deneme Adı", value=d_parsed["ad"], expand=True)
+                t_trh_in = girdi(r, label="Tarih", value=d_parsed["tarih"], width=130)
+                toplu_girdiler.append((g_idx, t_ad_in, t_trh_in))
+                toplu_satirlar_ui.append(ft.Row([t_ad_in, t_trh_in], spacing=8))
+
+            def toplu_tarihleri_kaydet(e):
+                degisen = 0
+                for g_idx, t_ad_in, t_trh_in in toplu_girdiler:
+                    if 0 <= g_idx < len(DB["netler"]):
+                        y_ad = (t_ad_in.value or "").strip()
+                        y_trh = (t_trh_in.value or "").strip()
+                        if y_ad:
+                            DB["netler"][g_idx]["ad"] = y_ad
+                        if y_trh:
+                            DB["netler"][g_idx]["tarih"] = y_trh
+                        degisen += 1
+                ui["toplu_tarih_duzenle"] = False
+                kaydet("netler")
+                yenile()
+                snack(f"✅ {degisen} denemenin adı ve tarihi tek seferde güncellendi!")
+
+            toplu_duzenleme_karti.append(ft.Container(
+                padding=14, border_radius=16, bgcolor=opak(0.10, r["hdr"]), border=kenar(1.5, r["hdr"]),
+                content=ft.Column([
+                    ft.Text("📅 Tüm Deneme Tarihlerini & İsimlerini Hızlı Düzenle", size=14, weight=ft.FontWeight.W_800, color=r["hdr"]),
+                    ft.Text("Aşağıdan tüm denemelerin tarihlerini tek ekranda değiştirip 'Tümünü Kaydet'e basabilirsin:", size=11, color=r["muted"]),
+                    *toplu_satirlar_ui,
+                    buton(r, "💾 Tüm Tarihleri Tek Seferde Kaydet", toplu_tarihleri_kaydet, genis=True, yukseklik=44),
                 ], spacing=8),
             ))
 
         satir_listesi = []
+        duz_idx = ui.get("duzenlenen_net_idx")
         for gercek_idx, k in reversed(indeksli_kayitlar):
             d_s = deneme_satiri_ayristir(k)
             isaretli = gercek_idx in secili_set
-            duzenleniyor_mu = (ui.get("duzenlenen_net_idx") == gercek_idx)
-            satir_listesi.append(ft.Container(
-                padding=pad_sim(horizontal=8, vertical=6), border_radius=14,
-                bgcolor=opak(0.12, r["hdr"]) if (isaretli or duzenleniyor_mu) else r["bg"],
-                border=kenar(1.5 if (isaretli or duzenleniyor_mu) else 1, r["hdr"] if (isaretli or duzenleniyor_mu) else r["border"]),
-                content=ft.Row([
+            duzenleniyor_mu = (duz_idx == gercek_idx)
+            satir_icerigi = [
+                ft.Row([
                     ft.Checkbox(
                         value=isaretli,
                         on_change=tek_sec_degistir(gercek_idx),
@@ -2587,8 +2800,9 @@ def main(page: ft.Page):
                         content=ft.Text(f"{d_s['toplam']:.2f}", size=12, weight=ft.FontWeight.W_800, color=r["hdr"]),
                     ),
                     ft.IconButton(
-                        icon=ik("EDIT_NOTE"), icon_color=r["hdr"], icon_size=20,
-                        tooltip="Bu denemenin netlerini düzenle ✏️",
+                        icon=ik("CLOSE") if duzenleniyor_mu else ik("EDIT_NOTE"),
+                        icon_color=r["hdr"], icon_size=20,
+                        tooltip="Düzenlemeyi kapat ✕" if duzenleniyor_mu else "Bu denemenin netlerini ve tarihini düzenle ✏️",
                         on_click=tek_deneme_duzenle_ac(gercek_idx),
                     ),
                     ft.IconButton(
@@ -2597,6 +2811,15 @@ def main(page: ft.Page):
                         on_click=tek_deneme_sil(gercek_idx, d_s["ad"]),
                     ),
                 ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ]
+            if duzenleniyor_mu and 0 <= gercek_idx < len(DB["netler"]):
+                satir_icerigi.append(_satir_ici_duzenleme_formu_olustur(gercek_idx))
+
+            satir_listesi.append(ft.Container(
+                padding=pad_sim(horizontal=8, vertical=6), border_radius=14,
+                bgcolor=opak(0.12, r["hdr"]) if (isaretli or duzenleniyor_mu) else r["bg"],
+                border=kenar(1.5 if (isaretli or duzenleniyor_mu) else 1, r["hdr"] if (isaretli or duzenleniyor_mu) else r["border"]),
+                content=ft.Column(satir_icerigi, spacing=8),
             ))
 
         return ft.Column([
@@ -2606,8 +2829,8 @@ def main(page: ft.Page):
             excel_btn,
             *excel_bilgi_karti,
             ft.Divider(height=6, color=r["border"]),
-            ft.Row(yonetim_butonlari, spacing=6),
-            *duzenleme_karti,
+            ft.Row(yonetim_butonlari, wrap=True, spacing=6, run_spacing=6),
+            *toplu_duzenleme_karti,
             *satir_listesi,
         ], spacing=10)
 
@@ -3083,16 +3306,55 @@ def main(page: ft.Page):
         return ft.Row(sutunlar, vertical_alignment=ft.CrossAxisAlignment.END)
 
     def gun_sonu_sayfasi_olustur(r):
-        bugun = bugun_str()
-        if ui["gs_tarih"] != bugun:
-            mevcut_kayit = next((g for g in DB["gunluk"] if g["tarih"] == bugun), None)
-            ui["gs_tarih"] = bugun
+        takvim_bugun = bugun_str()
+        oto_tarih = gun_sonu_varsayilan_tarihi()
+        if ui.get("gs_tarih") not in (oto_tarih, takvim_bugun):
+            ui["gs_tarih"] = oto_tarih
+            mevcut_kayit = next((g for g in DB["gunluk"] if g["tarih"] == oto_tarih), None)
+            ui["gs_puan"] = int(mevcut_kayit.get("performans", 0)) if mevcut_kayit else 0
+            ui["gs_not"] = mevcut_kayit.get("gunluk", "") if mevcut_kayit else ""
+        elif oto_tarih != takvim_bugun and ui.get("_gs_oto_hatirlat") != oto_tarih:
+            ui["_gs_oto_hatirlat"] = oto_tarih
+            ui["gs_tarih"] = oto_tarih
+            mevcut_kayit = next((g for g in DB["gunluk"] if g["tarih"] == oto_tarih), None)
             ui["gs_puan"] = int(mevcut_kayit.get("performans", 0)) if mevcut_kayit else 0
             ui["gs_not"] = mevcut_kayit.get("gunluk", "") if mevcut_kayit else ""
 
-        canli = canli_eklenmemis_sn()
-        bugun_toplam = gun_sn(bugun) + canli
+        bugun = ui["gs_tarih"] or oto_tarih
+        oturum_canli = (
+            canli_eklenmemis_sn()
+            if (zm["durum"] != "bos" and aktif_calisma_tarihi() == bugun)
+            else 0
+        )
+        bugun_toplam = gun_sn(bugun) + oturum_canli
         baslama = DB["gun"]["baslama"] if DB["gun"].get("tarih") == bugun else ""
+
+        def gs_tarih_degis(secilen_t):
+            ui["gs_tarih"] = secilen_t
+            mevcut = next((g for g in DB["gunluk"] if g["tarih"] == secilen_t), None)
+            ui["gs_puan"] = int(mevcut.get("performans", 0)) if mevcut else 0
+            ui["gs_not"] = mevcut.get("gunluk", "") if mevcut else ""
+            yenile()
+
+        tarih_secici = []
+        if oto_tarih != takvim_bugun:
+            tarih_secici.append(
+                ft.Container(
+                    padding=10, border_radius=12, bgcolor=opak(0.12, r["hdr"]), border=kenar(1, r["hdr"]),
+                    content=ft.Column([
+                        ft.Text(
+                            f"🌙 Gece 12'yi geçti! Kronometreyi açtığın tarih ({oto_tarih}) seçildi.",
+                            size=12, weight=ft.FontWeight.W_700, color=r["hdr"],
+                        ),
+                        segment(
+                            r,
+                            [f"📅 {oto_tarih} (Kronometre)", f"📅 {takvim_bugun} (Bugün)"],
+                            0 if bugun == oto_tarih else 1,
+                            lambda idx: gs_tarih_degis(oto_tarih if idx == 0 else takvim_bugun),
+                        ),
+                    ], spacing=6),
+                )
+            )
 
         def bilgi(ikon, etiket, deger):
             return ft.Row([
@@ -3102,11 +3364,12 @@ def main(page: ft.Page):
             ], spacing=10)
 
         ozet = kart(r, ft.Column([
-            bolum_basligi(r, ik("NIGHTLIGHT_ROUND"), "Bugünün Özeti"),
+            bolum_basligi(r, ik("NIGHTLIGHT_ROUND"), f"Gün Özeti ({bugun})"),
+            *tarih_secici,
             bilgi(ik("WB_SUNNY"), "Derse başlama", baslama or "Kronometre başlatılmadı"),
             bilgi(ik("TIMER"), "Çalışma süresi", sn_metni(bugun_toplam)),
             bilgi(ik("BEDTIME"), "Bitiş saati", f"Kaydedince ({datetime.now().strftime('%H:%M')})"),
-            *([ft.Text("⏱ Kronometre açık, kaydedince süresi otomatik eklenecek.", size=12, color=r["hdr"])] if canli else []),
+            *([ft.Text("⏱ Kronometre açık, kaydedince süresi kronometre tarihine otomatik eklenecek.", size=12, color=r["hdr"])] if oturum_canli else []),
         ], spacing=12))
 
         def puan_sec(i):
@@ -3137,24 +3400,27 @@ def main(page: ft.Page):
             if not ui["gs_puan"]:
                 snack("Önce bugünkü performansını seç 🙂")
                 return
+            hedef_tarih = bugun
             if zm["durum"] != "bos":
+                hedef_tarih = aktif_calisma_tarihi()
                 krono_bitir_kaydet()
-            sn = gun_sn(bugun)
-            ilk = DB["gun"]["baslama"] if DB["gun"].get("tarih") == bugun else "-"
+            sn = gun_sn(hedef_tarih)
+            ilk = DB["gun"]["baslama"] if DB["gun"].get("tarih") == hedef_tarih else "-"
             kayit = {
-                "tarih": bugun, "baslama": ilk or "-", "bitis": datetime.now().strftime("%H:%M"),
+                "tarih": hedef_tarih, "baslama": ilk or "-", "bitis": datetime.now().strftime("%H:%M"),
                 "sn": sn, "saat": round(sn / 3600.0, 2), "performans": ui["gs_puan"],
                 "gunluk": (ui["gs_not"] or "").strip(),
             }
-            DB["gunluk"] = [g for g in DB["gunluk"] if g["tarih"] != bugun] + [kayit]
+            DB["gunluk"] = [g for g in DB["gunluk"] if g["tarih"] != hedef_tarih] + [kayit]
+            ui["son_oturum_tarih"] = ""
             kaydet("gunluk")
             # Yoldaşın Günlüğü kaydını otomatik oluştur ve Postacı Kuş kontrolü yap
-            evcil_motor.gunluk_olustur(tarih_str=bugun, calisma_dk=sn // 60)
+            evcil_motor.gunluk_olustur(tarih_str=hedef_tarih, calisma_dk=sn // 60)
             evcil_postaci_kontrol_et()
             p_ = PERFORMANS[ui["gs_puan"] - 1]
-            yonetici_haber(f"🌙 {kullanici_adi()} gününü kaydetti",
+            yonetici_haber(f"🌙 {kullanici_adi()} gününü kaydetti ({hedef_tarih})",
                            f"{sn_metni(sn)} çalıştı • {p_[0]} {p_[1]}" + (f" • {kayit['gunluk'][:80]}" if kayit["gunluk"] else ""))
-            snack("Gün kaydedildi. İyi uykular! 💖")
+            snack(f"{hedef_tarih} günü kaydedildi. İyi uykular! 💖")
             kutlama()
             yenile()
 
@@ -5353,7 +5619,7 @@ def main(page: ft.Page):
                 for u, d in users.items() if isinstance(d, dict)}
 
     def panel_veri_cek_islem(zorla=False, senkron=False):
-        """Panel verilerini buluttan çeker ve önbelleğe yazar. Sekme/öğrenci geçişlerinde tekrar ağ çağrısı yapmaz."""
+        """Panel verilerini buluttan paralel olarak çeker ve önbelleğe yazar. Sekme/öğrenci geçişlerinde tekrar ağ çağrısı yapmaz."""
         simdi_z = time.time()
         if not zorla and panel["son_cek"] > 0 and (simdi_z - panel["son_cek"]) < 20.0:
             return
@@ -5363,12 +5629,33 @@ def main(page: ft.Page):
         def _cek():
             panel["yukleniyor"] = True
             try:
-                users = bulut_oku() or {}
-                seriler_all = bulut_get("seri") or {}
-                dm_index_all = bulut_get("dm_index") or {}
-                notlar = {k: v for k, v in (bulut_get("ayarlar/notlar") or {}).items() if isinstance(v, dict)}
-                mektuplar = {k: v for k, v in (bulut_get("ayarlar/evcil_mektuplar") or {}).items() if isinstance(v, dict)}
-                yon = (bulut_get("yonetici") or {}).get("kullanici", "")
+                # Gerçek çalışma zamanında 6 Firebase isteğini sıralı (6x2sn=12sn) yerine PARALEL (~0.4sn) çalıştır!
+                if threading.Thread.__name__ == "Thread":
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=6) as ex_pool:
+                        f_users = ex_pool.submit(bulut_oku)
+                        f_seri = ex_pool.submit(bulut_get, "seri")
+                        f_dm = ex_pool.submit(bulut_get, "dm_index")
+                        f_not = ex_pool.submit(bulut_get, "ayarlar/notlar")
+                        f_mektup = ex_pool.submit(bulut_get, "ayarlar/evcil_mektuplar")
+                        f_yon = ex_pool.submit(bulut_get, "yonetici")
+                        users = f_users.result() or {}
+                        seriler_all = f_seri.result() or {}
+                        dm_index_all = f_dm.result() or {}
+                        ham_notlar = f_not.result() or {}
+                        ham_mektuplar = f_mektup.result() or {}
+                        ham_yon = f_yon.result() or {}
+                else:
+                    users = bulut_oku() or {}
+                    seriler_all = bulut_get("seri") or {}
+                    dm_index_all = bulut_get("dm_index") or {}
+                    ham_notlar = bulut_get("ayarlar/notlar") or {}
+                    ham_mektuplar = bulut_get("ayarlar/evcil_mektuplar") or {}
+                    ham_yon = bulut_get("yonetici") or {}
+
+                notlar = {k: v for k, v in (ham_notlar if isinstance(ham_notlar, dict) else {}).items() if isinstance(v, dict)}
+                mektuplar = {k: v for k, v in (ham_mektuplar if isinstance(ham_mektuplar, dict) else {}).items() if isinstance(v, dict)}
+                yon = (ham_yon if isinstance(ham_yon, dict) else {}).get("kullanici", "")
                 panel["veri"] = users if isinstance(users, dict) else {}
                 panel["seriler"] = seriler_all if isinstance(seriler_all, dict) else {}
                 panel["dm_index"] = dm_index_all if isinstance(dm_index_all, dict) else {}
@@ -5378,6 +5665,12 @@ def main(page: ft.Page):
                 panel["imza"] = imza_hesapla(panel["veri"])
                 panel["hata"] = ""
                 panel["son_cek"] = time.time()
+                # Günün Notu önbelleğini de aynı anda güncelle (ekstra ağ isteğine gerek kalmasın)
+                sosyal["notlar_cache"] = [
+                    v["m"] for v in notlar.values()
+                    if isinstance(v, dict) and v.get("m") and v.get("k", "") in ("", oturum["kullanici"])
+                ]
+                sosyal["notlar_son_cek"] = panel["son_cek"]
             except Exception as ex:
                 panel["hata"] = f"Buluttan veriler çekilemedi: {ex}"
                 panel["son_cek"] = time.time()
@@ -5678,6 +5971,10 @@ def main(page: ft.Page):
 
     def panel_sayfasi_olustur(r):
         if not ui["panel_giris"]:
+            # Kullanıcı şifreyi yazarken arka planda verileri şimdiden paralel çekmeye başla (Giriş'e basınca 0 sn bekleme!)
+            if panel["son_cek"] == 0.0 and not panel["yukleniyor"] and threading.Thread.__name__ == "Thread":
+                panel_veri_cek_islem(zorla=False, senkron=False)
+
             sifre = girdi(r, label="Panel Şifresi", password=True, can_reveal_password=True)
             hata = ft.Text(ui["panel_hata"], color=KIRMIZI)
 
@@ -5685,12 +5982,16 @@ def main(page: ft.Page):
                 if (sifre.value or "").strip() == PANEL_SIFRESI:
                     ui["panel_giris"] = True
                     ui["panel_hata"] = ""
+                    if not panel.get("veri") and oturum.get("kullanici"):
+                        panel["veri"] = {oturum["kullanici"]: copy.deepcopy(DB)}
                     yonetici_kaydet()
-                    panel_veri_cek_islem(zorla=True, senkron=True)
                     snack("Giriş Başarılı! ✅")
+                    yenile()
+                    if (time.time() - float(panel.get("son_cek") or 0.0)) > 15.0:
+                        panel_veri_cek_islem(zorla=True, senkron=(threading.Thread.__name__ != "Thread"))
                 else:
                     ui["panel_hata"] = "Şifre yanlış!"
-                yenile()
+                    yenile()
 
             sifre.on_submit = giris
             return ft.Column([kart(r, ft.Column([
@@ -5699,7 +6000,7 @@ def main(page: ft.Page):
 
         # İlk kez açılıyorsa ve önbellek boşsa çek; sekme veya öğrenci değiştirirken ASLA tekrar ağ çağrısı yapma!
         if panel["son_cek"] == 0.0 and not panel["yukleniyor"]:
-            panel_veri_cek_islem(zorla=True, senkron=True)
+            panel_veri_cek_islem(zorla=True, senkron=(threading.Thread.__name__ != "Thread"))
         elif (time.time() - panel["son_cek"]) > 25.0 and not panel["yukleniyor"]:
             panel_veri_cek_islem(zorla=False, senkron=False)
 
@@ -6391,19 +6692,41 @@ def main(page: ft.Page):
 
         def test(e):
             def is_():
-                ok, hata = ntfy_gonder(konu, "🔔 Test bildirimi", f"Merhaba {kullanici_adi()}! Bildirimler çalışıyor 🎉", 3)
+                try:
+                    kaydet("bildirim")
+                    if oturum["kullanici"]:
+                        bulut_guncelle(oturum["kullanici"], {"bildirim": DB["bildirim"]})
+                except Exception:
+                    pass
+                ok, hata = ntfy_gonder(konu, "🔔 Test bildirimi", f"Merhaba {kullanici_adi()}! Bildirimler çalışıyor 🎉", 4)
                 snack("✅ Test bildirimi gönderildi, telefonuna bak!" if ok else f"⚠️ Gitmedi: {hata}")
             arka_plan(is_)
+
+        def konu_kopyala(e):
+            try:
+                if hasattr(page, "set_clipboard"):
+                    page.set_clipboard(konu)
+                    snack(f"📋 Konu kopyalandı: {konu}")
+                    return
+            except Exception:
+                pass
+            snack(f"Konu adı: {konu}")
 
         kurulum = kart(r, ft.Column([
             bolum_basligi(r, ik("NOTIFICATIONS_ACTIVE"), "Telefon bildirimini kur (1 kere)"),
             ft.Text("1) Play Store / App Store'dan ücretsiz “ntfy” uygulamasını kur.\n"
-                    "2) Aşağıdaki düğmeye bas (ya da ntfy'de + ile şu konuya abone ol).\n"
+                    "2) Aşağıdaki düğmeye bas (veya ntfy'de '+' tuşuyla şu konuya abone ol).\n"
                     "3) Test bildirimi gönder. Uygulama kapalıyken de bildirim gelir.",
                     size=13, color=r["txt"]),
-            ft.Container(padding=12, border_radius=12, bgcolor=r["bg"], border=kenar(1, r["border"]),
-                         content=ft.Text(konu or "…", selectable=True, size=13, weight=ft.FontWeight.W_700, color=r["hdr"])),
-            buton(r, "ntfy uygulamasında abone ol", lambda e: url_ac(f"ntfy://{host}/{konu}"), genis=True),
+            ft.Container(
+                padding=12, border_radius=12, bgcolor=r["bg"], border=kenar(1, r["border"]),
+                content=ft.Row([
+                    ft.Text(konu or "…", selectable=True, size=13, weight=ft.FontWeight.W_700, color=r["hdr"], expand=True),
+                    ft.IconButton(icon=ik("CONTENT_COPY"), icon_color=r["hdr"], tooltip="Konuyu kopyala", on_click=konu_kopyala),
+                ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ),
+            buton(r, "📲 ntfy uygulamasında abone ol", lambda e: url_ac(f"ntfy://{host}/{konu}"), genis=True),
+            buton(r, "🌐 Tarayıcıda / Web'de Aç", lambda e: url_ac(f"{NTFY_SUNUCU}/{konu}"), genis=True, ikincil=True),
             buton(r, "Test bildirimi gönder 🔔", test, genis=True, ikincil=True),
         ], spacing=10))
 
@@ -7332,8 +7655,79 @@ def main(page: ft.Page):
     # ==========================================
     # 17. ANA İSKELET, NAVİGASYON, TEMA
     # ==========================================
-    kok = ft.Container(expand=True, padding=pad_only(left=10, right=10, top=8, bottom=0))
-    ui_kapsayici = ft.Container(expand=True)
+    kok = ft.Container(expand=True, padding=pad_only(left=10, right=10, top=6, bottom=0))
+    ust_nav_kap = ft.Container()
+    sayfa_govde_kap = ft.Container(expand=True)
+    ui_kapsayici = ft.Container(
+        expand=True,
+        content=ft.Column([ust_nav_kap, sayfa_govde_kap], expand=True, spacing=8),
+    )
+
+    UST_SEKMELER = [
+        (0, ik("HOME_OUTLINED"), ik("HOME"), "Ana"),
+        (1, ik("TIMER_OUTLINED"), ik("TIMER"), "Çalış"),
+        (2, ik("SHOW_CHART_OUTLINED"), ik("SHOW_CHART"), "Netler"),
+        (3, ik("PETS"), ik("PETS"), "Evcil"),
+        (4, ik("FORUM_OUTLINED"), ik("FORUM"), "Sosyal"),
+        (5, ik("GRID_VIEW_OUTLINED"), ik("GRID_VIEW"), "Menü"),
+    ]
+
+    def sekme_sec(idx):
+        ui["sekme"] = int(idx)
+        ui["alt"] = None
+        ui["panel_giris"] = False
+        ui["surpriz"] = ""
+        if ui["sekme"] != 4:
+            aktif_isaretle("")
+        yenile()
+        if ui["sekme"] == 1 and zm["durum"] == "calisiyor":
+            tik_baslat()
+
+    def ust_sekme_cubugu_olustur(r):
+        genislik = int(page.width or 400)
+        genis_ekran = genislik >= 620
+        aktif_idx = int(ui.get("sekme") or 0)
+        butonlar = []
+        for idx, ikon_pasif, ikon_aktif, etiket in UST_SEKMELER:
+            secili = (aktif_idx == idx)
+            ikon_ctrl = ft.Icon(
+                ikon_aktif if secili else ikon_pasif,
+                size=18 if genis_ekran else 17,
+                color=okunur_renk(r["hdr"]) if secili else r["muted"],
+            )
+            yazi_ctrl = ft.Text(
+                etiket,
+                size=12 if genis_ekran else 10,
+                weight=ft.FontWeight.W_800 if secili else ft.FontWeight.W_600,
+                color=okunur_renk(r["hdr"]) if secili else r["txt"],
+                max_lines=1,
+                **({"overflow": ft.TextOverflow.ELLIPSIS} if hasattr(ft, "TextOverflow") else {}),
+            )
+            ic = (
+                ft.Row([ikon_ctrl, yazi_ctrl], spacing=5, alignment=ft.MainAxisAlignment.CENTER, tight=True)
+                if genis_ekran else
+                ft.Column([ikon_ctrl, yazi_ctrl], spacing=2,
+                          horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                          alignment=ft.MainAxisAlignment.CENTER, tight=True)
+            )
+            butonlar.append(ft.Container(
+                expand=True,
+                padding=pad_sim(horizontal=4, vertical=8 if genis_ekran else 6),
+                border_radius=13,
+                bgcolor=r["hdr"] if secili else SEFFAF,
+                ink=True,
+                on_click=lambda e, i=idx: sekme_sec(i),
+                alignment=ORTA,
+                content=ic,
+            ))
+        return ft.Container(
+            padding=4,
+            border_radius=18,
+            bgcolor=r["card_bg"],
+            border=kenar(1, r["border"]),
+            shadow=ft.BoxShadow(blur_radius=10, color=opak(0.06, "#000000"), offset=ft.Offset(0, 2)),
+            content=ft.Row(butonlar, spacing=3),
+        )
 
     def birlestir(eski, yeni):
         """Aynı sayfayı yeniden çizerken eski Column'u korur, sadece içeriğini değiştirir.
@@ -7359,7 +7753,7 @@ def main(page: ft.Page):
         if s_ == 1:
             a += (ui.get("calis_tab", 0), zm["durum"], zm["mod"], bool(ui.get("ilk_ders_paylasim_acik")))
         elif s_ == 2:
-            a += (ui["net_tab"], ui.get("duzenlenen_net_idx"))
+            a += (ui["net_tab"],)
         elif s_ == 3:
             a += (ui.get("evcil_panel"), ui["evcil_tab"], ui["acik_mektup"]["letter_id"] if isinstance(ui.get("acik_mektup"), dict) else None)
         elif s_ == 4:
@@ -7373,6 +7767,7 @@ def main(page: ft.Page):
         return a
 
     def icerik_guncelle(r):
+        ust_nav_kap.content = duzelt(ust_sekme_cubugu_olustur(r))
         s = ui["sekme"]
         if s == 0:
             yeni = ana_sayfa_olustur(r)
@@ -7387,38 +7782,20 @@ def main(page: ft.Page):
         else:
             yeni = diger_sayfasi_olustur(r)
         anahtar = sayfa_anahtari()
-        eski = ui_kapsayici.content
+        eski = sayfa_govde_kap.content
         if not (ui["_anahtar"] == anahtar and eski is not None and birlestir(eski, yeni)):
-            ui_kapsayici.content = yeni
+            sayfa_govde_kap.content = yeni
         ui["_anahtar"] = anahtar
-        duzelt(ui_kapsayici.content)
+        duzelt(sayfa_govde_kap.content)
 
     def nav_degisti(e):
-        ui["sekme"] = e.control.selected_index
-        ui["alt"] = None
-        ui["panel_giris"] = False
-        ui["surpriz"] = ""
-        if ui["sekme"] != 4:
-            aktif_isaretle("")
-        yenile()
-        if ui["sekme"] == 1 and zm["durum"] == "calisiyor":
-            tik_baslat()
+        sekme_sec(e.control.selected_index)
 
-    page.navigation_bar = ft.NavigationBar(
-        selected_index=0, on_change=nav_degisti, height=68,
-        destinations=[
-            ft.NavigationBarDestination(icon=ik("HOME_OUTLINED"), selected_icon=ik("HOME"), label="Ana"),
-            ft.NavigationBarDestination(icon=ik("TIMER_OUTLINED"), selected_icon=ik("TIMER"), label="Çalış"),
-            ft.NavigationBarDestination(icon=ik("SHOW_CHART_OUTLINED"), selected_icon=ik("SHOW_CHART"), label="Netler"),
-            ft.NavigationBarDestination(icon=ik("PETS"), selected_icon=ik("PETS"), label="Evcil"),
-            ft.NavigationBarDestination(icon=ik("FORUM_OUTLINED"), selected_icon=ik("FORUM"), label="Sosyal"),
-            ft.NavigationBarDestination(icon=ik("GRID_VIEW_OUTLINED"), selected_icon=ik("GRID_VIEW"), label="Menü"),
-        ],
-    )
+    page.navigation_bar = None
 
     def giris_ac():
         with ui_kilit:
-            page.navigation_bar.visible = False
+            page.navigation_bar = None
             kok.content = duzelt(giris_ekrani_olustur(renk()))
             page.update()
 
@@ -7427,8 +7804,7 @@ def main(page: ft.Page):
             ui["sekme"] = 0
             ui["alt"] = None
             ui["_anahtar"] = None
-            page.navigation_bar.selected_index = 0
-            page.navigation_bar.visible = True
+            page.navigation_bar = None
             bildirim_konu_hazirla()
             aktif_isaretle("")
             icerik_guncelle(renk())
@@ -7447,8 +7823,7 @@ def main(page: ft.Page):
             page.theme_mode = r["mode"]
             page.theme = ft.Theme(color_scheme_seed=r["hdr"])
             page.dark_theme = ft.Theme(color_scheme_seed=r["hdr"])
-            page.navigation_bar.bgcolor = r["card_bg"]
-            page.navigation_bar.indicator_color = opak(0.25, r["hdr"])
+            page.navigation_bar = None
             if kok.content is ui_kapsayici:
                 icerik_guncelle(r)
             elif kok.content is not None:
@@ -7462,23 +7837,31 @@ def main(page: ft.Page):
         toplam = int((YKS_TARIHI - datetime.now()).total_seconds())
         if toplam <= 0:
             return
+        if toplam == gk.get("_son_toplam_sn"):
+            return
+        gk["_son_toplam_sn"] = toplam
         degerler = (toplam // 86400, (toplam % 86400) // 3600, (toplam % 3600) // 60, toplam % 60)
         with ui_kilit:
             metin_list = gk.get("metinler") or []
+            degisti = False
             for t, d in zip(metin_list, degerler):
-                t.value = str(d)
+                d_str = str(d)
+                if t.value != d_str:
+                    t.value = d_str
+                    degisti = True
+                    try:
+                        t.update()
+                    except Exception:
+                        pass
+            if degisti:
                 try:
-                    t.update()
-                except Exception:
-                    pass
-            try:
-                page.update()
-            except Exception:
-                try:
-                    _flet_agac_onar()
                     page.update()
                 except Exception:
-                    pass
+                    try:
+                        _flet_agac_onar()
+                        page.update()
+                    except Exception:
+                        pass
 
     async def _async_canli_saat_gorevi():
         """Flet'in ana asyncio döngüsü üzerinde her yarım saniyede çalışarak hem Kronometre/Pomodoro'yu
@@ -7679,6 +8062,12 @@ def main(page: ft.Page):
         "deneme_duzenle_islem": deneme_duzenle_islem,
         "denemeleri_baska_hesaba_kopyala_islem": denemeleri_baska_hesaba_kopyala_islem,
         "kronometre_su_bildirim_kontrol": kronometre_su_bildirim_kontrol,
+        "aktif_calisma_tarihi": aktif_calisma_tarihi,
+        "ders_calisma_serisi_bilgisi": ders_calisma_serisi_bilgisi,
+        "gun_sonu_varsayilan_tarihi": gun_sonu_varsayilan_tarihi,
+        "sekme_sec": sekme_sec,
+        "ust_nav_kap": ust_nav_kap,
+        "sayfa_govde_kap": sayfa_govde_kap,
         "canli_calisma_odasi_cek": canli_calisma_odasi_cek,
         "plan_gecmise_ekle": plan_gecmise_ekle,
         "plan_onerileri_bul": plan_onerileri_bul,

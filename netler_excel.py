@@ -45,6 +45,7 @@ def deneme_satiri_ayristir(kayit, varsayilan_tarih=None):
     return {
         "ad": ad,
         "tarih": tarih,
+        "sinav": str(k.get("sinav") or "TYT").strip().upper(),
         "tr": tr_net,
         "sos": sos_net,
         "mat": mat_net,

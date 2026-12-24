@@ -192,8 +192,10 @@ def resim_olustur(b64, **kw):
     return ft.Container(**{k: v for k, v in kw.items() if k in ("width", "height")})
 
 
-def foto_hazirla(veri, maks=720, kalite=72):
-    """Telefondan gelen fotoğrafı küçültüp base64'e çevirir. (b64, hata) döndürür."""
+def foto_hazirla(veri, maks=960, kalite=76):
+    """Telefondan gelen büyük fotoğrafları bile uyumlu boyuta küçültüp base64'e çevirir. (b64, hata) döndürür."""
+    if not veri:
+        return None, "Fotoğraf verisi okunamadı."
     try:
         from PIL import Image, ImageOps
     except Exception:
@@ -201,16 +203,29 @@ def foto_hazirla(veri, maks=720, kalite=72):
     if Image is not None:
         try:
             im = Image.open(io.BytesIO(veri))
-            im = ImageOps.exif_transpose(im).convert("RGB")
-            im.thumbnail((maks, maks))
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=kalite, optimize=True)
-            return base64.b64encode(buf.getvalue()).decode("ascii"), ""
+            try:
+                im = ImageOps.exif_transpose(im)
+            except Exception:
+                pass
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            ham_son = None
+            for m_boy, q in ((maks, kalite), (720, 62), (600, 50), (480, 40)):
+                kopya = im.copy()
+                kopya.thumbnail((m_boy, m_boy))
+                buf = io.BytesIO()
+                kopya.save(buf, "JPEG", quality=q, optimize=True)
+                ham_son = buf.getvalue()
+                if len(ham_son) <= 650_000:
+                    break
+            return base64.b64encode(ham_son).decode("ascii"), ""
         except Exception as ex:
+            if len(veri) <= 10_000_000:
+                return base64.b64encode(veri).decode("ascii"), ""
             return None, f"Fotoğraf işlenemedi: {ex}"
-    if len(veri) <= 700_000:
+    if len(veri) <= 10_000_000:
         return base64.b64encode(veri).decode("ascii"), ""
-    return None, "Fotoğraf çok büyük (Pillow paketi kurulu değil, küçültemedim)."
+    return None, "Fotoğraf dosyası çok büyük (en fazla 10 MB yüklenebilir)."
 
 
 def yeni_id():
@@ -334,6 +349,23 @@ def db_hazirla(ham):
         db[k] = d if d is not None else copy.deepcopy(varsayilan)
     for k in LISTE_ANAHTARLARI:
         db[k] = listeye(db[k])
+    # Eski sürümden kalan ve 'tarih' alanı olmayan denemelerin tarihinin her gün bugünün tarihine (25 Kasım vb.) kaymasını önle
+    son_gecerli_tarih = None
+    for n_kayit in db.get("netler", []):
+        if not isinstance(n_kayit, dict):
+            continue
+        mevcut_t = str(n_kayit.get("tarih") or "").strip()
+        if mevcut_t:
+            try:
+                son_gecerli_tarih = datetime.strptime(mevcut_t.replace("-", "."), "%d.%m.%Y").date()
+            except Exception:
+                pass
+        else:
+            if son_gecerli_tarih is not None:
+                son_gecerli_tarih = son_gecerli_tarih + timedelta(days=7)
+                n_kayit["tarih"] = son_gecerli_tarih.strftime("%d.%m.%Y")
+            else:
+                n_kayit["tarih"] = "01.10.2026"
     if not isinstance(db["plan"], dict):
         db["plan"] = copy.deepcopy(HAFTALIK_PLAN)
     for g in GUNLER:

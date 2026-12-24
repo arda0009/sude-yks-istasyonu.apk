@@ -7,8 +7,8 @@ try:
 except ImportError:
     requests = None
 
-FIREBASE_URL = os.environ.get("FIREBASE_URL", "https://yks-istasyonu-default-rtdb.firebaseio.com").rstrip("/")
-NTFY_SUNUCU = os.environ.get("NTFY_SUNUCU", "https://ntfy.sh").rstrip("/")
+FIREBASE_URL = (os.environ.get("FIREBASE_URL") or "https://yks-istasyonu-default-rtdb.firebaseio.com").strip().rstrip("/")
+NTFY_SUNUCU = (os.environ.get("NTFY_SUNUCU") or "https://ntfy.sh").strip().rstrip("/")
 ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 
@@ -304,14 +304,17 @@ def calistir():
     seriler = requests.get(f"{FIREBASE_URL}/seri.json", timeout=10).json() or {}
     simdi = istanbul_simdi()
     gonderilecekler = degerlendir({"users": users, "seri": seriler}, simdi)
+    fb_url = (FIREBASE_URL or "https://yks-istasyonu-default-rtdb.firebaseio.com").strip().rstrip("/")
+    ntfy_url = (NTFY_SUNUCU or "https://ntfy.sh").strip().rstrip("/")
     for b in gonderilecekler:
         try:
             r = requests.post(
-                NTFY_SUNUCU,
-                json={"topic": b["konu"], "title": b["baslik"], "message": b["mesaj"], "priority": b["oncelik"]},
-                timeout=10,
+                ntfy_url,
+                json={"topic": b["konu"], "title": b["baslik"], "message": b["mesaj"], "priority": int(b.get("oncelik", 3))},
+                timeout=12,
             )
             r.raise_for_status()
+            print(f"Bildirim gönderildi [{b['kategori']}] -> {b['kullanici']} ({b['konu']})")
             requests.patch(
                 f"{FIREBASE_URL}/users/{b['kullanici']}/bildirim_log.json",
                 json={b["log_anahtari"]: int(simdi.timestamp() * 1000)},
