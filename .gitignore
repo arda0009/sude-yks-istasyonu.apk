@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.db
+yks_asistan_veri.json
+*.xlsx
+build/
+.venv/
